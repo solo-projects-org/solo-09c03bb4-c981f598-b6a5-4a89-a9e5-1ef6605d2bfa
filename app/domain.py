@@ -37,6 +37,14 @@ class ConflictError(DomainError):
     """The request contradicts already stored immutable data."""
 
 
+class ReceiptError(RuntimeError):
+    """Preparing or staging the transaction receipt failed.
+
+    The surrounding write transaction is rolled back, so lab reports and the
+    monthly summary keep their last committed results.
+    """
+
+
 _MONTH_RE = re.compile(r"^(\d{4})-(0[1-9]|1[0-2])$")
 
 # SQLite stores INTEGER as a signed 64-bit value; larger Python ints would be

@@ -88,12 +88,18 @@ def database_path(explicit: str | None = None) -> str:
     return explicit or os.environ.get("TP_DB_PATH", "data/tp.sqlite3")
 
 
+# Test seam: wrap every connection before it is used. Production leaves this at
+# its identity default; failure-injection tests replace it to simulate errors
+# at precise points (e.g. a failing COMMIT).
+connection_wrapper = staticmethod(lambda conn: conn)
+
+
 def _connect(path: str) -> sqlite3.Connection:
     conn = sqlite3.connect(path, timeout=10.0, isolation_level=None)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     conn.execute("PRAGMA busy_timeout = 10000")
-    return conn
+    return connection_wrapper(conn)
 
 
 def connect(path: str) -> sqlite3.Connection:

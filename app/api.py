@@ -7,12 +7,18 @@ import sqlite3
 from contextlib import asynccontextmanager
 from typing import Literal, Optional, Union
 
-from fastapi import FastAPI, Query, Request, Response
-from fastapi.responses import JSONResponse
+from fastapi import FastAPI, Query, Request
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field, model_validator
 
-from . import db, service
-from .domain import ConflictError, DomainError, NotFoundError, ReportContent
+from . import db, receipts, service
+from .domain import (
+    ConflictError,
+    DomainError,
+    NotFoundError,
+    ReceiptError,
+    ReportContent,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -183,11 +189,16 @@ class RetestOut(BaseModel):
 
 def create_app(db_path: Optional[str] = None) -> FastAPI:
     path = db.database_path(db_path)
+    spool_dir = receipts.default_spool_dir(path)
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
         db.initialize(path)
+        # Sweep spool files abandoned by a crashed process from a previous boot.
+        receipts.initialize_spool(spool_dir)
         yield
+        # Best-effort cleanup of anything still staged at shutdown.
+        receipts.sweep_spool(spool_dir)
 
     app = FastAPI(
         title="Single-section total phosphorus check",
@@ -201,6 +212,8 @@ def create_app(db_path: Optional[str] = None) -> FastAPI:
         ),
         lifespan=lifespan,
     )
+    app.state.db_path = path
+    app.state.spool_dir = spool_dir
 
     @app.exception_handler(NotFoundError)
     async def _not_found(_: Request, exc: NotFoundError) -> JSONResponse:
@@ -222,6 +235,16 @@ def create_app(db_path: Optional[str] = None) -> FastAPI:
         return JSONResponse(
             status_code=500,
             content={"detail": "storage failure; previous results remain in effect"},
+        )
+
+    @app.exception_handler(ReceiptError)
+    async def _receipt_error(_: Request, exc: ReceiptError) -> JSONResponse:
+        # Receipt preparation happens inside the write transaction, which has
+        # been rolled back; reports and the monthly summary keep prior results.
+        logging.getLogger("tp-check").exception("receipt preparation failed")
+        return JSONResponse(
+            status_code=500,
+            content={"detail": "receipt preparation failed; previous results remain in effect"},
         )
 
     @app.get("/healthz", tags=["ops"], summary="Liveness check")
@@ -259,7 +282,12 @@ def create_app(db_path: Optional[str] = None) -> FastAPI:
         description=(
             "A new revision is created with status 201. Re-posting the identical "
             "report number, revision and content is idempotent and returns 200 "
-            "without adding a report, re-counting or recomputing the summary."
+            "without adding a report, re-counting or recomputing the summary. "
+            "The receipt is a fixed snapshot of this transaction: the sample "
+            "verdict, every stored report revision and the current revision "
+            "map. It is spooled to disk before the transaction commits and "
+            "streamed afterwards, so a slow reader never blocks other writers "
+            "and memory stays flat as revisions accumulate."
         ),
         responses={
             200: {
@@ -275,20 +303,34 @@ def create_app(db_path: Optional[str] = None) -> FastAPI:
                 ),
             },
             422: {"model": ErrorBody, "description": "Invalid interval or month"},
+            500: {
+                "model": ErrorBody,
+                "description": (
+                    "Receipt staging or storage failed; the transaction was "
+                    "rolled back and previous results remain in effect"
+                ),
+            },
         },
     )
-    def submit_report(sample_no: str, body: ReportSubmit, response: Response) -> dict:
-        outcome = service.submit_report(
+    def submit_report(sample_no: str, body: ReportSubmit) -> StreamingResponse:
+        prepared = service.submit_report(
             path,
             sample_no=sample_no,
             report_no=body.report_no,
             revision=body.revision,
             content=body.content(),
             sampling_month=body.sampling_month,
+            spool_dir=spool_dir,
         )
-        if outcome["idempotent"]:
-            response.status_code = 200
-        return outcome
+        # The receipt is complete on disk and the transaction has committed.
+        # Stream it without buffering; the generator removes the spool when the
+        # body has been fully sent or when the client disconnects midway.
+        return StreamingResponse(
+            receipts.stream_spool(prepared.spool_path),
+            status_code=prepared.status_code,
+            media_type="application/json",
+            headers={"content-length": str(prepared.size)},
+        )
 
     @app.get(
         "/summary",
@@ -321,7 +363,6 @@ def create_app(db_path: Optional[str] = None) -> FastAPI:
     ) -> dict:
         return service.retest_samples(path, month)
 
-    app.state.db_path = path
     return app
 
 

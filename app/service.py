@@ -9,16 +9,19 @@ is added in the same transaction. No other sample is scanned.
 
 from __future__ import annotations
 
+import json
 import sqlite3
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Optional
 
-from . import db
+from . import db, receipts
 from .domain import (
     ConflictError,
     DomainError,
     Interval,
     NotFoundError,
+    ReceiptError,
     ReportContent,
     intersect,
     validate_month,
@@ -103,6 +106,24 @@ def get_sample(path: str, sample_no: str) -> dict:
         return _sample_view(conn, sample_no)
 
 
+def _report_row_to_dict(row: sqlite3.Row, current_revisions: dict[str, int]) -> dict:
+    """Convert one reports row into the public report representation."""
+    return {
+        "report_no": row["report_no"],
+        "revision": row["revision"],
+        "result": ReportContent(
+            row["kind"],
+            row["lower"],
+            row["upper"],
+            bool(row["upper_inclusive"]),
+            row["detection_limit"],
+        ).to_result_dict(),
+        "is_current": current_revisions.get(row["report_no"]) == row["revision"],
+        "fingerprint": row["fingerprint"],
+        "created_at": row["created_at"],
+    }
+
+
 def _sample_view(conn: sqlite3.Connection, sample_no: str) -> dict:
     sample = conn.execute(
         "SELECT sample_no, sampling_month, created_at FROM samples WHERE sample_no = ?",
@@ -136,25 +157,93 @@ def _sample_view(conn: sqlite3.Connection, sample_no: str) -> dict:
         "status": state["status"] if state is not None else "no_reports",
         "current_interval": _state_interval(state),
         "current_revisions": latest,
-        "reports": [
-            {
-                "report_no": row["report_no"],
-                "revision": row["revision"],
-                "result": ReportContent(
-                    row["kind"],
-                    row["lower"],
-                    row["upper"],
-                    bool(row["upper_inclusive"]),
-                    row["detection_limit"],
-                ).to_result_dict(),
-                "is_current": latest[row["report_no"]] == row["revision"],
-                "fingerprint": row["fingerprint"],
-                "created_at": row["created_at"],
-            }
-            for row in reports
-        ],
+        "reports": [_report_row_to_dict(row, latest) for row in reports],
         "updated_at": state["updated_at"] if state is not None else None,
     }
+
+
+def _json(value) -> bytes:
+    return json.dumps(value, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+
+def _stream_sample_view(
+    conn: sqlite3.Connection, sample_no: str, spool: "receipts.ReceiptSpool"
+) -> None:
+    """Spool the full sample view without materialising the report history.
+
+    All heavy rows are streamed through a server-side cursor one at a time;
+    the peak Python footprint is independent of how many revisions exist. The
+    key order matches the ``SampleOut`` schema exactly, so the wire format is
+    identical to the old in-memory response.
+    """
+    sample = conn.execute(
+        "SELECT sample_no, sampling_month, created_at FROM samples WHERE sample_no = ?",
+        (sample_no,),
+    ).fetchone()
+    if sample is None:
+        raise NotFoundError(f"sample {sample_no!r} does not exist")
+
+    # The current-revision map is keyed by report number, whose count is
+    # bounded by the number of distinct reports, not by revisions.
+    current_revisions = dict(
+        conn.execute(
+            "SELECT report_no, MAX(revision) FROM reports WHERE sample_no = ? "
+            "GROUP BY report_no",
+            (sample_no,),
+        ).fetchall()
+    )
+
+    state = conn.execute(
+        "SELECT status, lower, upper, upper_inclusive, updated_at "
+        "FROM sample_state WHERE sample_no = ?",
+        (sample_no,),
+    ).fetchone()
+
+    spool.write(b'{"sample_no":')
+    spool.write(_json(sample["sample_no"]))
+    spool.write(b',"sampling_month":')
+    spool.write(_json(sample["sampling_month"]))
+    spool.write(b',"created_at":')
+    spool.write(_json(sample["created_at"]))
+    spool.write(b',"status":')
+    spool.write(_json(state["status"] if state is not None else "no_reports"))
+    spool.write(b',"current_interval":')
+    spool.write(
+        b"null"
+        if state is None or state["status"] != "ok"
+        else _json(
+            Interval(
+                state["lower"], state["upper"], bool(state["upper_inclusive"])
+            ).to_dict()
+        )
+    )
+    spool.write(b',"current_revisions":')
+    spool.write(_json(current_revisions))
+    spool.write(b',"reports":[')
+
+    # Dedicated cursor: interleaving fetchmany() with other execute() calls on
+    # the same connection would invalidate the row iteration.
+    cursor = conn.execute(
+        "SELECT report_no, revision, kind, lower, upper, upper_inclusive, "
+        "detection_limit, fingerprint, created_at "
+        "FROM reports WHERE sample_no = ? ORDER BY report_no, revision",
+        (sample_no,),
+    )
+    first = True
+    while True:
+        rows = cursor.fetchmany(128)
+        if not rows:
+            break
+        for row in rows:
+            if not first:
+                spool.write(b",")
+            first = False
+            spool.write(_json(_report_row_to_dict(row, current_revisions)))
+    cursor.close()
+
+    spool.write(b'],"updated_at":')
+    spool.write(_json(state["updated_at"] if state is not None else None))
+    spool.write(b"}")
 
 
 def _state_interval(state: Optional[sqlite3.Row]) -> Optional[dict]:
@@ -170,6 +259,19 @@ def _state_interval(state: Optional[sqlite3.Row]) -> Optional[dict]:
 # ---------------------------------------------------------------------------
 
 
+@dataclass(frozen=True)
+class PreparedReceipt:
+    """A receipt fully spooled inside a now-committed write transaction."""
+
+    status_code: int
+    accepted: bool
+    idempotent: bool
+    report_no: str
+    revision: int
+    spool_path: str
+    size: int
+
+
 def submit_report(
     path: str,
     sample_no: str,
@@ -177,7 +279,8 @@ def submit_report(
     revision: int,
     content: ReportContent,
     sampling_month: Optional[str] = None,
-) -> dict:
+    spool_dir: Optional[str] = None,
+) -> PreparedReceipt:
     """Store one report revision and update only this sample's aggregates.
 
     Rules:
@@ -185,6 +288,12 @@ def submit_report(
     * an exact re-post (same report, revision and content) is an idempotent no-op;
     * the same report number and revision with different content is rejected;
     * a revision older than the stored maximum cannot be introduced afterwards.
+
+    The complete JSON receipt (sample verdict, all report revisions, current
+    revision map) is streamed to a spool file while the write transaction is
+    open. The transaction commits only after the spool has been fully written
+    and fsynced; if anything fails beforehand the rollback leaves both lab
+    reports and the monthly summary at their last committed state.
     """
     sample_no = _validate_identifier(sample_no, "sample_no")
     report_no = _validate_identifier(report_no, "report_no")
@@ -193,72 +302,111 @@ def submit_report(
     if sampling_month is not None:
         validate_month(sampling_month)
 
-    with db.write_transaction(path) as conn:
-        sample = _ensure_sample(conn, sample_no, sampling_month)
-        existing = conn.execute(
-            "SELECT sample_no, revision, fingerprint FROM reports "
-            "WHERE report_no = ? ORDER BY revision",
-            (report_no,),
-        ).fetchall()
+    spool_directory = spool_dir or receipts.default_spool_dir(path)
+    receipts.ensure_spool_dir(spool_directory)
+    spool = receipts.ReceiptSpool(spool_directory)
+    with spool:
+        with db.write_transaction(path) as conn:
+            sample = _ensure_sample(conn, sample_no, sampling_month)
 
-        if existing and existing[0]["sample_no"] != sample_no:
-            raise ConflictError(
-                f"report number {report_no!r} already belongs to sample "
-                f"{existing[0]['sample_no']!r}"
-            )
-
-        fingerprint = content.fingerprint()
-        same_revision = next(
-            (row for row in existing if row["revision"] == revision), None
-        )
-        if same_revision is not None:
-            if same_revision["fingerprint"] != fingerprint:
+            # Point lookups on the (report_no, revision) primary key instead of
+            # loading every revision: memory here must stay O(1) however many
+            # times this report has been corrected.
+            owner = conn.execute(
+                "SELECT sample_no FROM reports WHERE report_no = ? LIMIT 1",
+                (report_no,),
+            ).fetchone()
+            if owner is not None and owner["sample_no"] != sample_no:
                 raise ConflictError(
-                    f"report {report_no!r} revision {revision} already exists with "
-                    "different content"
+                    f"report number {report_no!r} already belongs to sample "
+                    f"{owner['sample_no']!r}"
                 )
-            view = _sample_view(conn, sample_no)
-            return {
-                "accepted": False,
-                "idempotent": True,
-                "report_no": report_no,
-                "revision": revision,
-                "sample": view,
-            }
 
-        highest = existing[-1]["revision"] if existing else 0
-        if revision <= highest:
-            raise ConflictError(
-                f"report {report_no!r} revision {revision} is not newer than the "
-                f"stored highest revision {highest}"
-            )
+            fingerprint = content.fingerprint()
+            same_revision = conn.execute(
+                "SELECT fingerprint FROM reports "
+                "WHERE report_no = ? AND revision = ?",
+                (report_no, revision),
+            ).fetchone()
+            if same_revision is not None:
+                if same_revision["fingerprint"] != fingerprint:
+                    raise ConflictError(
+                        f"report {report_no!r} revision {revision} already exists "
+                        "with different content"
+                    )
+                accepted = False
+                idempotent = True
+            else:
+                highest_row = conn.execute(
+                    "SELECT MAX(revision) AS revision FROM reports "
+                    "WHERE report_no = ?",
+                    (report_no,),
+                ).fetchone()
+                highest = highest_row["revision"] or 0
+                if revision <= highest:
+                    raise ConflictError(
+                        f"report {report_no!r} revision {revision} is not newer "
+                        f"than the stored highest revision {highest}"
+                    )
 
-        conn.execute(
-            "INSERT INTO reports(report_no, sample_no, revision, kind, lower, upper, "
-            "upper_inclusive, detection_limit, fingerprint, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                report_no,
-                sample_no,
-                revision,
-                content.kind,
-                content.lower,
-                content.upper,
-                1 if content.upper_inclusive else 0,
-                content.detection_limit,
-                fingerprint,
-                _now(),
-            ),
+                conn.execute(
+                    "INSERT INTO reports(report_no, sample_no, revision, kind, "
+                    "lower, upper, upper_inclusive, detection_limit, fingerprint, "
+                    "created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        report_no,
+                        sample_no,
+                        revision,
+                        content.kind,
+                        content.lower,
+                        content.upper,
+                        1 if content.upper_inclusive else 0,
+                        content.detection_limit,
+                        fingerprint,
+                        _now(),
+                    ),
+                )
+                _recompute_sample(conn, sample_no, sample["sampling_month"])
+                accepted = True
+                idempotent = False
+
+            # Build the whole receipt from this transaction's snapshot. Any
+            # correction committed later lands in another snapshot and can
+            # never be mixed into this spooled response. A failure here must
+            # roll the transaction back rather than commit an unseen write.
+            try:
+                spool.write(
+                    b'{"accepted":' + (b"true" if accepted else b"false")
+                    + b',"idempotent":' + (b"true" if idempotent else b"false")
+                    + b',"report_no":' + _json(report_no)
+                    + b',"revision":' + str(int(revision)).encode("ascii")
+                    + b',"sample":'
+                )
+                _stream_sample_view(conn, sample_no, spool)
+                spool.write(b"}")
+                spool.finish()
+            except (ConflictError, DomainError, NotFoundError):
+                raise
+            except ReceiptError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - converted to a 500 contract
+                raise ReceiptError(
+                    f"receipt preparation failed: {exc}"
+                ) from exc
+        # The write transaction has committed here; nothing further touches
+        # SQLite, so a slow network reader cannot hold the write lock.
+        spool.close_write_handle()
+        return PreparedReceipt(
+            status_code=200 if idempotent else 201,
+            accepted=accepted,
+            idempotent=idempotent,
+            report_no=report_no,
+            revision=revision,
+            spool_path=spool.path,
+            size=spool.size,
         )
-        _recompute_sample(conn, sample_no, sample["sampling_month"])
-        view = _sample_view(conn, sample_no)
-        return {
-            "accepted": True,
-            "idempotent": False,
-            "report_no": report_no,
-            "revision": revision,
-            "sample": view,
-        }
+    # Reaching this point means the ``with spool`` block exited with an
+    # exception: the spool file has already been removed by its __exit__.
 
 
 def _current_intervals(conn: sqlite3.Connection, sample_no: str) -> list[Interval]:

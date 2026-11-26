@@ -6,6 +6,7 @@
 tests
 requirements-dev.txt
 data
+spool
 *.sqlite3
 *.sqlite3-wal
 *.sqlite3-shm
